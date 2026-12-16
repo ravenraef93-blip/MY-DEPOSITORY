@@ -1,0 +1,176 @@
+import os
+import sys
+from typing import Dict, Optional, Tuple
+
+import cv2
+import numpy as np
+
+
+DEFAULT_SETTINGS: Dict[str, int] = {
+    "blur_level": 2,
+    "brightness": 25,
+    "contrast": 120,
+}
+
+
+def get_blur_kernel_size(level: int) -> int:
+    """Convert blur level (1-5) into an odd kernel size (3-11)."""
+    clamped_level = max(1, min(5, level))
+    return clamped_level * 2 + 1
+
+
+# --- Individual Edits (4 Required Edits) ---
+
+
+def apply_grayscale(image: np.ndarray) -> np.ndarray:
+    """Convert an image to grayscale and back to 3-channel BGR."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+
+def apply_blur(image: np.ndarray, settings: Dict[str, int]) -> np.ndarray:
+    """Apply Gaussian blur using the current blur_level setting."""
+    kernel_size = get_blur_kernel_size(settings["blur_level"])
+    return cv2.GaussianBlur(image, (kernel_size, kernel_size), sigmaX=0)
+
+
+def apply_edges(image: np.ndarray, settings: Dict[str, int]) -> np.ndarray:
+    """Detect edges with Canny using thresholds scaled by blur_level."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    level = max(1, settings["blur_level"])
+    low_threshold = max(20, 60 * level // 2)
+    high_threshold = max(low_threshold + 40, low_threshold * 2)
+    edges = cv2.Canny(gray, low_threshold, high_threshold)
+    return cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
+
+
+def apply_brightness_contrast(
+    image: np.ndarray, settings: Dict[str, int]
+) -> np.ndarray:
+    """Adjust brightness and contrast safely."""
+    alpha = settings["contrast"] / 100.0
+    beta = float(settings["brightness"])
+    return cv2.convertScaleAbs(image, alpha=alpha, beta=beta)
+
+
+# --- Preset (Combines 3 Visible Edits) ---
+
+
+def apply_preset(image: np.ndarray, settings: Dict[str, int]) -> np.ndarray:
+    """Combine brightness/contrast, Gaussian blur, and colored edge overlay."""
+    adjusted = apply_brightness_contrast(image, settings)
+    blurred = apply_blur(adjusted, settings)
+
+    gray = cv2.cvtColor(blurred, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 50, 150)
+
+    edge_overlay = np.zeros_like(blurred)
+    edge_overlay[:, :, 1] = edges
+    edge_overlay[:, :, 2] = edges
+
+    return cv2.addWeighted(blurred, 0.85, edge_overlay, 0.65, 0)
+
+
+# --- File Loading, Preview, Saving, and Menus ---
+
+
+def load_image(file_path: str) -> Optional[np.ndarray]:
+    """Load an image safely and return None if missing or unreadable."""
+    cleaned_path = file_path.strip().strip('"').strip("'")
+    if not cleaned_path:
+        print("[Error] File path cannot be empty.")
+        return None
+    if not os.path.isfile(cleaned_path):
+        print(f"[Error] File not found: '{cleaned_path}'")
+        return None
+
+    image = cv2.imread(cleaned_path, cv2.IMREAD_COLOR)
+    if image is None or image.size == 0:
+        print(f"[Error] Could not read a valid image from: '{cleaned_path}'")
+        return None
+
+    return image
+
+
+def preview_image(title: str, image: np.ndarray) -> None:
+    """Display a scaled preview window when GUI support is available."""
+    if image is None or image.size == 0:
+        print("[Warning] No image available to preview.")
+        return
+
+    height, width = image.shape[:2]
+    max_side = 900
+    display_image = image
+
+    if max(height, width) > max_side:
+        scale = max_side / float(max(height, width))
+        new_size = (max(1, int(width * scale)), max(1, int(height * scale)))
+        display_image = cv2.resize(image, new_size)
+
+    try:
+        cv2.imshow(title, display_image)
+        print("[Info] Press any key in the preview window to continue.")
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
+    except cv2.error:
+        print("[Info] Preview window not supported here; continuing to save option.")
+
+
+def save_image(image: np.ndarray, source_path: str, label: str) -> Optional[str]:
+    """Save output image inside outputs/ and return its file path."""
+    if image is None or image.size == 0:
+        print("[Error] Cannot save an empty image.")
+        return None
+
+    os.makedirs("outputs", exist_ok=True)
+    base_name = os.path.splitext(os.path.basename(source_path))[0]
+    safe_label = "".join(
+        char if char.isalnum() or char in ("", "-") else "" for char in label
+    )
+    output_path = os.path.join("outputs", f"{base_name}_{safe_label}.png")
+
+    if not cv2.imwrite(output_path, image):
+        print(f"[Error] Failed to save image to '{output_path}'.")
+        return None
+
+    print(f"[Saved] {output_path}")
+    return output_path
+
+
+def prompt_for_image() -> Tuple[str, np.ndarray]:
+    """Repeatedly ask for a valid image path until one loads cleanly."""
+    while True:
+        path = input("\nEnter image path (for example, portrait.jpg): ").strip()
+        image = load_image(path)
+        if image is not None:
+            height, width = image.shape[:2]
+            if height > width:
+                orientation = "Portrait"
+            elif width > height:
+                orientation = "Landscape"
+            else:
+                orientation = "Square"
+            print(f"[Loaded] {path} ({width}x{height}, {orientation})")
+            return path, image
+        print("Please try a valid image filename or path.")
+
+
+def edit_settings(settings: Dict[str, int]) -> None:
+    """Update adjustable settings with input validation."""
+    while True:
+        kernel_size = get_blur_kernel_size(settings["blur_level"])
+        print("\n--- Adjustable Settings ---")
+        print(f"1. Blur Level (1-5)        [Current: {settings['blur_level']} -> {kernel_size}x{kernel_size}]")
+        print(f"2. Brightness (-100 to 100) [Current: {settings['brightness']}]")
+        print(f"3. Contrast (50 to 200)     [Current: {settings['contrast']}%]")
+        print("4. Back to Main Menu")
+
+        choice = input("Select a setting (1-4): ").strip()
+
+        if choice == "1":
+            raw_value = input("Enter Blur Level (1-5): ").strip()
+            try:
+                value = int(raw_value)
+                if 1 <= value <= 5:
+                    settings["blur_level"] = value
+                    new_kernel = get_blur_kernel
